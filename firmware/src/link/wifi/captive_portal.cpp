@@ -4,12 +4,15 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <Update.h>
 
 static WebServer* s_http = nullptr;
 static DNSServer* s_dns  = nullptr;
 static bool       s_active = false;
 static WifiConfig s_cfg;
 static IPAddress  s_ip(192, 168, 4, 1);
+static volatile int s_update_pct = -1;   // -1 = no firmware upload in progress
+static String     s_update_err;          // why the last upload was refused ("" = ok)
 
 static const char PAGE_HEAD[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,7 +27,13 @@ fieldset{border:1px solid #333;border-radius:10px;margin:18px 0 0;padding:4px 14
 
 static const char PAGE_TAIL[] PROGMEM = R"HTML(<button type="submit">Save &amp; connect</button>
 <p style="margin-top:18px"><small>Token: run <code>claude setup-token</code> on a machine with Claude Code, signed in to that account, and paste the result (starts with sk-ant-oat01-). Tokens are stored on this device (plain flash) and sent only to api.anthropic.com. With more than one account, swipe left or right on the Usage screen to switch; the name shows at the top.</small></p>
-</form></body></html>)HTML";
+</form>
+<h1 style="margin-top:34px">Update firmware</h1>
+<p>Upload <code>firmware.bin</code> (not firmware.factory.bin). Settings and accounts are kept. Takes about a minute; keep this page open until it says done.</p>
+<form method="POST" action="/update" enctype="multipart/form-data">
+<input type="file" name="fw" accept=".bin" required>
+<button type="submit">Upload &amp; install</button></form>
+</body></html>)HTML";
 
 struct TzOpt { int mins; const char* label; };
 static const TzOpt TZ_OPTS[] = {
@@ -145,6 +154,81 @@ static void handle_save() {
     ESP.restart();
 }
 
+// ---- Firmware upload (OTA) ----
+// Header checks on the first chunk, so a wrong file is refused before anything
+// is written: ESP image magic, ESP32-S3 chip id, and the app descriptor that
+// only application images carry (rejects firmware.factory.bin, whose first
+// image is the bootloader).
+static bool fw_header_ok(const uint8_t* b, size_t n) {
+    if (n < 40) { s_update_err = "File too small"; return false; }
+    if (b[0] != 0xE9) { s_update_err = "Not an ESP32 firmware image"; return false; }
+    uint16_t chip = (uint16_t)b[12] | ((uint16_t)b[13] << 8);
+    if (chip != 9 /* ESP_CHIP_ID_ESP32S3 */) { s_update_err = "Firmware is for a different chip (need ESP32-S3)"; return false; }
+    uint32_t magic = (uint32_t)b[32] | ((uint32_t)b[33] << 8) | ((uint32_t)b[34] << 16) | ((uint32_t)b[35] << 24);
+    if (magic != 0xABCD5432) { s_update_err = "Not an app image - upload firmware.bin, not firmware.factory.bin"; return false; }
+    return true;
+}
+
+static void handle_update_upload() {
+    HTTPUpload& up = s_http->upload();
+    switch (up.status) {
+        case UPLOAD_FILE_START:
+            Serial.printf("portal: firmware upload \"%s\" started\n", up.filename.c_str());
+            s_update_err = "";
+            s_update_pct = 0;
+            break;
+        case UPLOAD_FILE_WRITE:
+            if (s_update_err.length()) break;                 // already refused; drain the rest
+            if (!Update.isRunning()) {
+                if (!fw_header_ok(up.buf, up.currentSize)) { Serial.printf("portal: upload refused: %s\n", s_update_err.c_str()); break; }
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) { s_update_err = Update.errorString(); break; }
+            }
+            if (Update.write(up.buf, up.currentSize) != up.currentSize) { s_update_err = Update.errorString(); Update.abort(); break; }
+            {
+                int total = s_http->clientContentLength();
+                if (total > 0) {
+                    int pct = (int)((uint64_t)up.totalSize * 100 / (uint32_t)total);
+                    s_update_pct = pct > 99 ? 99 : pct;
+                }
+            }
+            break;
+        case UPLOAD_FILE_END:
+            if (s_update_err.length()) break;
+            if (!Update.isRunning()) { s_update_err = "Empty file"; break; }
+            // end(true) verifies the image (incl. its SHA-256) and only then
+            // points the bootloader at the new slot.
+            if (!Update.end(true)) s_update_err = Update.errorString();
+            else Serial.printf("portal: firmware written (%u bytes)\n", (unsigned)up.totalSize);
+            break;
+        case UPLOAD_FILE_ABORTED:
+            if (Update.isRunning()) Update.abort();
+            s_update_err = "Upload interrupted";
+            break;
+    }
+}
+
+static void handle_update_done() {
+    log_req();
+    const bool ok = s_update_err.length() == 0 && !Update.hasError() && Update.isFinished();
+    String page = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                  "<body style=\"font-family:system-ui;background:#141413;color:#faf9f5;padding:24px\">";
+    if (ok) {
+        page += "<h1>Done</h1><p>Firmware installed. Clawdmeter is restarting into it and will rejoin your WiFi. You can close this page.</p></body>";
+        s_http->send(200, "text/html", page);
+        s_update_pct = 100;
+        delay(800);
+        ESP.restart();
+        return;
+    }
+    s_update_pct = -1;
+    page += "<h1>Update failed</h1><p>";
+    html_escape(s_update_err.length() ? s_update_err.c_str() : "Unknown error", page);
+    page += "</p><p>Nothing was changed; the current firmware keeps running.</p><p><a style=\"color:#d97757\" href=\"/\">Back</a></p></body>";
+    s_http->send(400, "text/html", page);
+}
+
+int portal_update_pct(void) { return s_update_pct; }
+
 static void log_req() {
     Serial.printf("portal: %s %s from %s\n",
         s_http->method() == HTTP_POST ? "POST" : "GET",
@@ -180,6 +264,7 @@ void portal_start(const WifiConfig& current) {
     s_http = new WebServer(80);
     s_http->on("/", HTTP_GET, handle_root);
     s_http->on("/save", HTTP_POST, handle_save);
+    s_http->on("/update", HTTP_POST, handle_update_done, handle_update_upload);
     // OS captive-portal probes → redirect so the "sign in" sheet appears
     s_http->on("/generate_204", handle_redirect);        // Android
     s_http->on("/gen_204", handle_redirect);
