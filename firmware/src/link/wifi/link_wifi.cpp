@@ -53,6 +53,12 @@ LinkStatus link_status(void) {
             s.state = LINK_WAITING;
             s.line1 = "To set up WiFi"; s.line2 = "join hotspot Clawdmeter"; s.line3 = "then open 192.168.4.1";
             s.detail = "";
+            if (portal_update_pct() >= 0) {
+                static char pct[24];
+                snprintf(pct, sizeof pct, "%d%%", portal_update_pct());
+                s.line1 = "Updating firmware"; s.line2 = pct; s.line3 = "keep power connected";
+                s.gen = s.gen * 131u + (uint32_t)portal_update_pct() + 1u;   // re-render as % changes
+            }
             break;
         case POLLER_CONNECTING:
         case POLLER_WAIT_TIME:

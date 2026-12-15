@@ -15,6 +15,8 @@
 >   The title shows the account name. If the clock is on, the title shows the name for 5 s after a switch, then alternates
 >   between the clock (8 s) and the name (4 s). An account with a bad token shows its error on its own screen without affecting the others.
 >   A device set up before this keeps its token as account 1 after an app-only flash.
+> - **Firmware updates over WiFi:** open the setup hotspot (hold PWR 3 s, release), browse to 192.168.4.1 and upload `firmware.bin`
+>   under "Update firmware". Settings are kept. See `docs/FORK-NOTES.md` for details and the USB caveat afterwards.
 > - Tested on a Waveshare ESP32-S3-Touch-AMOLED-2.16 (`waveshare_amoled_216_wifi` env).
 >
 > Not changed: everything else, including the open Copilot review findings on PR #202. If that PR changes, this fork needs rebasing.
