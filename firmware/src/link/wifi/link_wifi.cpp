@@ -12,7 +12,7 @@
 #include <stdio.h>
 
 static WifiConfig s_cfg;
-static char s_buf[320];
+static char s_buf[384];   // poller payload incl. the account tag
 static char s_ssid[40];
 static char s_detail[48];
 

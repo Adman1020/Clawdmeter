@@ -18,10 +18,12 @@ static const char PAGE_HEAD[] PROGMEM = R"HTML(<!doctype html><html><head><meta 
 h1{font-size:22px;margin:0 0 4px}p{color:#b0aea5;margin:0 0 20px}label{display:block;margin:14px 0 6px}
 input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #444;background:#1f1e1d;color:#faf9f5;font-size:16px}
 button{margin-top:22px;width:100%;padding:14px;border:0;border-radius:8px;background:#d97757;color:#141413;font-size:17px;font-weight:600}
-small{color:#8a877f}code{color:#faf9f5}</style></head><body><h1>Clawdmeter</h1><p>Standalone WiFi setup</p><form method="POST" action="/save">)HTML";
+small{color:#8a877f}code{color:#faf9f5}
+fieldset{border:1px solid #333;border-radius:10px;margin:18px 0 0;padding:4px 14px 14px}legend{color:#b0aea5;padding:0 6px}
+.rm{display:flex;align-items:center;gap:8px;margin-top:10px;color:#b0aea5}.rm input{width:auto}</style></head><body><h1>Clawdmeter</h1><p>Standalone WiFi setup</p><form method="POST" action="/save">)HTML";
 
 static const char PAGE_TAIL[] PROGMEM = R"HTML(<button type="submit">Save &amp; connect</button>
-<p style="margin-top:18px"><small>Token: run <code>claude setup-token</code> on a machine with Claude Code and paste the result (starts with sk-ant-oat01-). It is stored on this device (plain flash) and sent only to api.anthropic.com.</small></p>
+<p style="margin-top:18px"><small>Token: run <code>claude setup-token</code> on a machine with Claude Code, signed in to that account, and paste the result (starts with sk-ant-oat01-). Tokens are stored on this device (plain flash) and sent only to api.anthropic.com. With more than one account, swipe left or right on the Usage screen to switch; the name shows at the top.</small></p>
 </form></body></html>)HTML";
 
 struct TzOpt { int mins; const char* label; };
@@ -65,16 +67,36 @@ static void html_escape(const char* in, String& out) {
 static void log_req();
 static void handle_root() {
     log_req();
-    String page; page.reserve(4096);
+    String page; page.reserve(7168);
     page += FPSTR(PAGE_HEAD);
     page += "<label>WiFi network</label><input name=\"ssid\" required maxlength=\"32\" value=\"";
     html_escape(s_cfg.ssid, page);
     // Never echo the stored password: this is an open AP. Empty = keep current.
     page += "\"><label>WiFi password</label><input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"";
     page += s_cfg.pass[0] ? "(keep current password)" : "";
-    page += "\"><label>Anthropic token</label><input name=\"token\" maxlength=\"255\" placeholder=\"";
-    page += s_cfg.token[0] ? "(keep current token)" : "sk-ant-oat01-…";
     page += "\">";
+    // One block per account slot. Used slots are packed from 0, so showing the
+    // used ones plus one empty slot is enough; the rest appear after saving.
+    const int used = prov_account_count(s_cfg);
+    const int shown = used < MAX_ACCOUNTS ? used + 1 : MAX_ACCOUNTS;
+    for (int i = 0; i < shown; i++) {
+        const WifiAccount& a = s_cfg.acct[i];
+        char idx[4]; snprintf(idx, sizeof idx, "%d", i);
+        page += "<fieldset><legend>Account "; page += (i + 1);
+        page += (i >= used) ? (used ? " (add another)" : "") : "";
+        page += "</legend><label>Name shown on the device</label><input name=\"n"; page += idx;
+        page += "\" maxlength=\""; page += (ACCOUNT_NAME_LEN - 1); page += "\" placeholder=\"e.g. Work\" value=\"";
+        html_escape(a.name, page);
+        page += "\"><label>Anthropic token</label><input name=\"t"; page += idx;
+        page += "\" maxlength=\"255\" autocomplete=\"off\" placeholder=\"";
+        page += a.token[0] ? "(keep current token)" : "sk-ant-oat01-…";
+        page += "\">";
+        if (a.token[0]) {
+            page += "<label class=\"rm\"><input type=\"checkbox\" name=\"x"; page += idx;
+            page += "\" value=\"1\">Remove this account</label>";
+        }
+        page += "</fieldset>";
+    }
     append_selects(page, s_cfg.tz_minutes, s_cfg.hour_fmt);
     page += FPSTR(PAGE_TAIL);
     uint32_t t0 = millis();
@@ -97,11 +119,21 @@ static void handle_save() {
     if (!ssid.length()) { s_http->send(400, "text/plain", "WiFi network name is required"); return; }
     WifiConfig c = s_cfg;
     String pass = s_http->arg("pass");
-    String tok  = s_http->arg("token"); tok.trim();
     bool creds_changed = (ssid != s_cfg.ssid) || (pass.length() > 0);
     copy_field(c.ssid, sizeof c.ssid, ssid);
     if (pass.length()) copy_field(c.pass, sizeof c.pass, pass);     // empty = keep existing
-    if (tok.length())  copy_field(c.token, sizeof c.token, tok);    // empty = keep existing
+    for (int i = 0; i < MAX_ACCOUNTS; i++) {
+        char k[4];
+        snprintf(k, sizeof k, "x%d", i);
+        if (s_http->arg(k) == "1") { memset(&c.acct[i], 0, sizeof c.acct[i]); continue; }
+        snprintf(k, sizeof k, "t%d", i);
+        String tok = s_http->arg(k); tok.trim();
+        if (tok.length()) copy_field(c.acct[i].token, sizeof c.acct[i].token, tok);   // empty = keep existing
+        snprintf(k, sizeof k, "n%d", i);
+        if (s_http->hasArg(k)) prov_set_name(c.acct[i].name, s_http->arg(k).c_str());
+        if (!c.acct[i].token[0]) c.acct[i].name[0] = '\0';   // a name alone is not an account
+    }
+    prov_compact(&c);
     c.tz_minutes = s_http->arg("tz").toInt();
     int tf = s_http->arg("tf").toInt(); c.hour_fmt = (tf == 12 || tf == 24) ? tf : 0;
     if (creds_changed) c.ever_ok = false;   // new credentials must prove themselves again

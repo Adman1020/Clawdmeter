@@ -22,7 +22,9 @@
 #include "hal/imu_hal.h"
 #include "hal/sound_hal.h"
 
-static UsageData usage = {};
+static UsageData usage = {};   // scratch: the payload being parsed (any account)
+// Last session % per account, for reset (chime) detection. -1 = no sample yet.
+static float last_session_pct[MAX_ACCOUNTS] = { -1, -1, -1, -1 };
 
 // ---- LVGL draw buffers (partial render mode) ----
 // PSRAM-equipped boards (S3) can comfortably hold larger strips. PSRAM-free
@@ -100,6 +102,7 @@ static void my_touch_cb(lv_indev_t* indev, lv_indev_data_t* data) {
 
 // Parse a JSON line into UsageData.
 static bool parse_json(const char* json, UsageData* out) {
+    memset(out, 0, sizeof *out);
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, json);
     if (err) {
@@ -120,6 +123,10 @@ static bool parse_json(const char* json, UsageData* out) {
     strlcpy(out->reset_date, doc["rd"] | "", sizeof(out->reset_date));
     out->clock_epoch = doc["t"] | 0L;
     out->clock_fmt = doc["tf"] | 24;
+    int a = doc["a"] | 0;
+    out->account = (a >= 0 && a < MAX_ACCOUNTS) ? a : 0;
+    strlcpy(out->name, doc["n"] | "", sizeof(out->name));
+    strlcpy(out->err, doc["e"] | "", sizeof(out->err));
     out->ok = doc["ok"] | false;
     out->valid = true;
     return true;
@@ -179,9 +186,13 @@ static void check_serial_cmd() {
             } else if (strcmp(cmd_buf, "screenshot") == 0) send_screenshot();
             else if (strcmp(cmd_buf, "buzz") == 0)  sound_hal_play_reset();
             else if (strcmp(cmd_buf, "ble-reset") == 0) ble_clear_bonds();
+            else if (strncmp(cmd_buf, "show ", 5) == 0) {   // "show <n>": switch the usage view to account n
+                int n = atoi(cmd_buf + 5);
+                if (!ui_select_account(n - 1)) Serial.printf("show: no account %d yet\n", n);
+            }
             else if (!link_serial_cmd(cmd_buf) && cmd_buf[0])
                 // Never echo the line: a mistyped `token …` would print the secret.
-                Serial.println("unknown command (screenshot, buzz, ble-reset; WiFi builds: ssid, pass, token, tz, hourfmt, status, wifi-reset)");
+                Serial.println("unknown command (screenshot, buzz, ble-reset, show <n>; WiFi builds: ssid, pass, token, tz, hourfmt, status, wifi-reset)");
             cmd_pos = 0;
             cmd_overflow = false;
         } else if (cmd_pos < CMD_BUF_SIZE - 1) {
@@ -393,20 +404,32 @@ void loop() {
 
     if (link_has_data()) {
         if (parse_json(link_get_data(), &usage)) {
-            int g_before = usage_rate_group();
-            bool session_reset = usage_rate_sample(usage.session_pct);
-            int g_after = usage_rate_group();
-            // 5-hour session limit refilled → chime so the user knows they can
-            // use Claude again (no-op on boards without a buzzer). Gated on the
-            // daemon's opt-in `chime` config; the `buzz` serial cmd ignores it.
-            if (session_reset && usage.chime) {
-                Serial.println("session reset detected — chime");
-                sound_hal_play_reset();
-            }
-            if (g_after != g_before) {
-                Serial.printf("usage rate: group %d -> %d (s=%.2f%%)\n",
-                    g_before, g_after, usage.session_pct);
-                if (splash_is_active()) splash_pick_for_current_rate();
+            const int a = usage.account;
+            if (usage.ok) {
+                // 5-hour session limit refilled (on any account) → chime so the
+                // user knows they can use Claude again (no-op on boards without
+                // a buzzer). Gated on the daemon's opt-in `chime` config; the
+                // `buzz` serial cmd ignores it. Tracked per account: payloads
+                // for different accounts interleave.
+                bool session_reset = last_session_pct[a] >= 0.0f &&
+                                     usage.session_pct + 5.0f < last_session_pct[a];
+                last_session_pct[a] = usage.session_pct;
+                if (session_reset && usage.chime) {
+                    Serial.printf("session reset detected (account %d) — chime\n", a + 1);
+                    sound_hal_play_reset();
+                }
+                // The usage rate (splash animation choice) follows the account
+                // on screen only.
+                if (a == ui_selected_account()) {
+                    int g_before = usage_rate_group();
+                    usage_rate_sample(usage.session_pct);
+                    int g_after = usage_rate_group();
+                    if (g_after != g_before) {
+                        Serial.printf("usage rate: group %d -> %d (s=%.2f%%)\n",
+                            g_before, g_after, usage.session_pct);
+                        if (splash_is_active()) splash_pick_for_current_rate();
+                    }
+                }
             }
             ui_update(&usage);
             link_ack();
