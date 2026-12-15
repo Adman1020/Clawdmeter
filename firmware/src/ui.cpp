@@ -530,6 +530,11 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_set_style_pad_all(usage_container, 0, 0);
     lv_obj_clear_flag(usage_container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(usage_container, global_click_cb, LV_EVENT_CLICKED, NULL);
+    // LVGL delivers a gesture to the first ancestor of the touched widget that
+    // does NOT bubble gestures. Every child bubbles by default, so without this
+    // the swipe lands on the screen object, gesture_cb never runs, and the
+    // release is treated as a tap (flip to splash).
+    lv_obj_remove_flag(usage_container, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(usage_container, gesture_cb, LV_EVENT_GESTURE, NULL);
 
     lbl_title = lv_label_create(usage_container);
