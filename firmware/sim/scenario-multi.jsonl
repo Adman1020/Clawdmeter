@@ -1,0 +1,6 @@
+# Multi-account sim scenario: two accounts interleaved, as the WiFi poller sends them.
+# Run with SIM_SCENARIO=sim/scenario-multi.jsonl. Swipe left/right (mouse drag) on
+# the Usage view to switch; the title shows the account name, alternating with the clock.
+{"name":"personal ok","hold_ms":1500,"a":0,"n":"Personal","s":42.0,"sr":180,"w":33.0,"wr":7900,"st":"allowed","ok":true,"t":1785474000,"tf":24}
+{"name":"work ok","hold_ms":1500,"a":1,"n":"Work","s":71.0,"sr":95,"w":58.0,"wr":4100,"st":"allowed","ok":true,"t":1785474000,"tf":24}
+{"name":"third bad token","hold_ms":1500,"a":2,"n":"Side project","ok":false,"e":"Bad token (401)"}

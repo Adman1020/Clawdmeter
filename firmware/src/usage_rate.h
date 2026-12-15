@@ -13,3 +13,7 @@ bool usage_rate_sample(float session_pct);
 // 0 = idle, 1 = normal, 2 = active, 3 = heavy.
 // Defaults to 0 when the buffer doesn't have enough samples yet.
 int usage_rate_group(void);
+
+// Forget all samples — called when the on-screen account changes, so a rate is
+// never computed across two different accounts' numbers.
+void usage_rate_reset(void);

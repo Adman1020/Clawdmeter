@@ -10,6 +10,11 @@
 > - **UK daylight saving:** the "UTC+0" timezone option in the WiFi setup portal is now "UK/Ireland (GMT/BST, auto DST)".
 >   It uses the POSIX rule `GMT0BST,M3.5.0/1,M10.5.0`, so reset times stay right when the clocks change.
 >   Other timezone options are still fixed offsets. True UTC is no longer selectable.
+> - **Multiple accounts (WiFi mode):** the setup portal takes up to 4 accounts, each a name plus a `claude setup-token`.
+>   The device polls them all and gives each its own Usage screen. **Swipe left/right on the Usage screen to switch.**
+>   The title shows the account name. If the clock is on, the title shows the name for 5 s after a switch, then alternates
+>   between the clock (8 s) and the name (4 s). An account with a bad token shows its error on its own screen without affecting the others.
+>   A device set up before this keeps its token as account 1 after an app-only flash.
 > - Tested on a Waveshare ESP32-S3-Touch-AMOLED-2.16 (`waveshare_amoled_216_wifi` env).
 >
 > Not changed: everything else, including the open Copilot review findings on PR #202. If that PR changes, this fork needs rebasing.

@@ -52,8 +52,10 @@ static volatile bool            s_portal_req = false;
 static volatile bool            s_success = false;
 static volatile bool            s_last_ok = false;
 static SemaphoreHandle_t        s_mutex;
-static char                     s_payload[320];
-static volatile bool            s_payload_ready = false;
+// One hand-off slot per account, so back-to-back polls of several accounts
+// never overwrite a payload the loop task has not taken yet.
+static char                     s_payload[MAX_ACCOUNTS][384];
+static volatile bool            s_payload_ready[MAX_ACCOUNTS] = {};
 
 static void set_phase(poller_phase_t ph) { if (s_phase != ph) { s_phase = ph; s_gen = s_gen + 1; } }
 static void set_err(poller_err_t e, int code = 0) {
@@ -69,12 +71,24 @@ static void* tls_calloc(size_t n, size_t sz) {
     return p;
 }
 
-static void publish(const char* json) {
+// Tags `json` (an object from usage_payload_build) with the account slot and
+// name — {"a":i,"n":"…",<rest>} — so the firmware can keep accounts apart.
+// Names are sanitised at provisioning time (no '"' or '\\'), so no escaping.
+static void publish(int i, const char* json) {
+    char lb[ACCOUNT_NAME_LEN + 8];
+    const char* name = prov_account_label(s_cfg, i, lb, sizeof lb);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    strncpy(s_payload, json, sizeof s_payload - 1);
-    s_payload[sizeof s_payload - 1] = '\0';
-    s_payload_ready = true;
+    snprintf(s_payload[i], sizeof s_payload[i], "{\"a\":%d,\"n\":\"%s\",%s", i, name, json + 1);
+    s_payload_ready[i] = true;
     xSemaphoreGive(s_mutex);
+}
+
+// Per-account failure (bad token, API error…): tell that account's screen why,
+// without touching the other accounts.
+static void publish_error(int i, const char* why) {
+    char j[64];
+    snprintf(j, sizeof j, "{\"ok\":false,\"e\":\"%s\"}", why);
+    publish(i, j);
 }
 
 // One API round-trip. Returns true when a usable payload was published.
@@ -89,7 +103,8 @@ static int effective_tz_minutes(long now_utc) {
     return lt.tm_isdst > 0 ? 60 : 0;
 }
 
-static bool poll_once() {
+static bool poll_once(int i) {
+    const char* token = s_cfg.acct[i].token;
     WiFiClientSecure tls;
     tls.setCACert(GTS_ROOT_R4_CA);
     tls.setHandshakeTimeout(15);            // seconds; default 120 s would park the task
@@ -97,7 +112,7 @@ static bool poll_once() {
     http.setTimeout(15000);
     http.setReuse(false);
     if (!http.begin(tls, API_URL)) { set_err(PERR_TLS); return false; }
-    http.addHeader("Authorization", String("Bearer ") + s_cfg.token);
+    http.addHeader("Authorization", String("Bearer ") + token);
     http.addHeader("anthropic-version", "2023-06-01");
     http.addHeader("anthropic-beta", "oauth-2025-04-20");
     http.addHeader("Content-Type", "application/json");
@@ -112,18 +127,23 @@ static bool poll_once() {
     http.end();
 
     // Rate-limit headers arrive on 200 *and* on 429 (limit exceeded); use both.
-    if (code == 401) { set_err(PERR_BAD_TOKEN, code); return false; }
-    if (code != 200 && code != 429) { set_err(PERR_API, code); return false; }
+    if (code == 401) { set_err(PERR_BAD_TOKEN, code); publish_error(i, "Bad token (401)"); return false; }
+    if (code != 200 && code != 429) {
+        set_err(PERR_API, code);
+        char why[24]; snprintf(why, sizeof why, "API error %d", code);
+        publish_error(i, why);
+        return false;
+    }
 
     RateLimitHeaders h = { v[0].c_str(), v[1].c_str(), v[2].c_str(), v[3].c_str(),
                            v[4].c_str(), v[5].c_str(), v[6].c_str(), v[7].c_str() };
     long now = (long)time(nullptr);
     PayloadOptions o = { now, effective_tz_minutes(now), s_cfg.hour_fmt };
     char out[320];
-    if (!usage_payload_build(h, o, out, sizeof out)) { set_err(PERR_NO_HEADERS, code); return false; }
-    publish(out);
+    if (!usage_payload_build(h, o, out, sizeof out)) { set_err(PERR_NO_HEADERS, code); publish_error(i, "No usage headers"); return false; }
+    publish(i, out);
     set_err(code == 429 ? PERR_RATE_LIMITED : PERR_NONE, code);
-    Serial.printf("wifi: poll ok (%d) heap=%u psram=%u stack_free=%u\n", code,
+    Serial.printf("wifi: poll ok acct %d (%d) heap=%u psram=%u stack_free=%u\n", i + 1, code,
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (unsigned)uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
@@ -163,7 +183,12 @@ static void task(void*) {
 
     WiFi.mode(WIFI_STA);
     WiFi.setHostname("clawdmeter");
-    uint32_t poll_interval = POLL_MS_MIN;
+    // Each account polls on its own schedule and backs off on its own, so one
+    // revoked token never slows the others down.
+    uint32_t interval[MAX_ACCOUNTS];
+    uint32_t due[MAX_ACCOUNTS];
+    bool     acct_ok[MAX_ACCOUNTS];
+    for (int i = 0; i < MAX_ACCOUNTS; i++) { interval[i] = POLL_MS_MIN; due[i] = 0; acct_ok[i] = false; }
     uint32_t reconnect_wait = RECONNECT_MS_MIN;
     int conn_fails = 0;
 
@@ -211,21 +236,37 @@ static void task(void*) {
             continue;
         }
 
-        bool ok = poll_once();
-        s_last_ok = ok;
-        if (ok) { s_success = true; poll_interval = POLL_MS_MIN; }
-        else {
-            poll_interval = poll_interval * 2 > POLL_MS_MAX ? POLL_MS_MAX : poll_interval * 2;
-            Serial.printf("wifi: poll failed (err %d code %d), next in %lus heap=%u largest=%u min=%u\n",
-                          (int)s_err, (int)s_err_code, (unsigned long)(poll_interval / 1000),
-                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                          (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+        const int n = prov_account_count(s_cfg);
+        const uint32_t now = millis();
+        bool polled = false;
+        for (int i = 0; i < n && !s_portal_req; i++) {
+            if ((int32_t)(now - due[i]) < 0 && due[i] != 0) continue;
+            bool ok = poll_once(i);
+            polled = true;
+            acct_ok[i] = ok;
+            if (ok) { s_success = true; interval[i] = POLL_MS_MIN; }
+            else {
+                interval[i] = interval[i] * 2 > POLL_MS_MAX ? POLL_MS_MAX : interval[i] * 2;
+                Serial.printf("wifi: poll failed acct %d (err %d code %d), next in %lus heap=%u largest=%u min=%u\n",
+                              i + 1, (int)s_err, (int)s_err_code, (unsigned long)(interval[i] / 1000),
+                              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+            }
+            due[i] = millis() + interval[i];
+            if (due[i] == 0) due[i] = 1;   // 0 means "poll now"
         }
-        s_gen = s_gen + 1;
+        if (polled) {
+            // The link counts as up while any account is getting data; per-account
+            // failures are shown on that account's own screen instead.
+            bool any_ok = false;
+            for (int i = 0; i < n; i++) any_ok |= acct_ok[i];
+            s_last_ok = any_ok;
+            if (any_ok && s_err != PERR_RATE_LIMITED) set_err(PERR_NONE);
+            s_gen = s_gen + 1;
+        }
 
-        for (uint32_t waited = 0; waited < poll_interval && !s_portal_req; waited += 250)
-            vTaskDelay(pdMS_TO_TICKS(250));
+        vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 
@@ -248,12 +289,20 @@ poller_err_t   poller_error(void)     { return s_err; }
 int            poller_error_code(void){ return s_err_code; }
 bool  poller_had_success(void)        { return s_success; }
 bool  poller_last_poll_ok(void)       { return s_last_ok; }
-bool  poller_has_payload(void)        { return s_payload_ready; }
+bool poller_has_payload(void) {
+    for (int i = 0; i < MAX_ACCOUNTS; i++) if (s_payload_ready[i]) return true;
+    return false;
+}
 
 bool poller_take_payload(char* dst, size_t cap) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    bool had = s_payload_ready;
-    if (had) { strncpy(dst, s_payload, cap - 1); dst[cap - 1] = '\0'; s_payload_ready = false; }
+    bool had = false;
+    for (int i = 0; i < MAX_ACCOUNTS && !had; i++) {
+        if (!s_payload_ready[i]) continue;
+        strncpy(dst, s_payload[i], cap - 1); dst[cap - 1] = '\0';
+        s_payload_ready[i] = false;
+        had = true;
+    }
     xSemaphoreGive(s_mutex);
     return had;
 }

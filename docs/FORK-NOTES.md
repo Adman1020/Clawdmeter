@@ -19,6 +19,15 @@ Branches: `feature/wifi-link` mirrors the PR branch; `local/london-tz` (default)
 - Host tests: `pio test -e sim` needs SDL2. Without it, compile directly: `g++ -std=gnu++17 -Ifirmware/src firmware/test/test_usage_payload/test_main.cpp firmware/src/link/wifi/usage_payload.cpp`.
 - Provisioning: join hotspot "Clawdmeter", open 192.168.4.1, enter 2.4 GHz WiFi, a `claude setup-token` token and "UK/Ireland (GMT/BST, auto DST)". Credentials live only in the device's NVS, never in this repo.
 
+## Multiple accounts
+WiFi builds hold up to 4 accounts (`MAX_ACCOUNTS` in `firmware/src/data.h`), each a name plus a token, set in the setup portal (hold PWR 3 s, then release, to reopen it) or over serial:
+`token <t>` / `token2 <t>` … `token4 <t>`, `name <s>` / `name2 <s>` …, `forget2` (later accounts move up), `status` lists them, `show 2` switches the screen.
+- NVS: slot 1 keeps the old `token` key; other slots use `token1..3`. Names are `name0..3`. Used slots are always packed from slot 1.
+- Each account is polled every 60 s with its own backoff, so that's one tiny Haiku request per account per minute.
+- Payloads gain `"a"` (slot, 0-based), `"n"` (name) and, on per-account failure, `{"ok":false,"e":"..."}`. All are optional, so the BLE daemon's single-account payloads still work as slot 0. The BLE daemon does not send multiple accounts yet. It could send one payload per `config_dirs` entry with `a`/`n` set.
+- Chime fires on a session reset of any account. The splash's usage-rate animation follows the account on screen.
+- Sim: `SIM_SCENARIO=sim/scenario-multi.jsonl`.
+
 ## Auto power-off
 On battery (no USB), the device does a full PMU shutdown 10 minutes after the screen blanks (screen blanks after 30 min idle). Press PWR to wake it. Tune with `AUTOOFF_AFTER_SLEEP_MS` in `firmware/src/idle_cfg.h` (0 disables). Implemented via `power_hal_power_off()`; a no-op on boards without a PMU.
 

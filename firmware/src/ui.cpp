@@ -6,6 +6,8 @@
 #include "clawd_still.h"
 #include "icons.h"
 #include "hal/board_caps.h"
+#include "usage_rate.h"
+#include <string.h>
 
 // Custom fonts (scaled for 314 PPI, ~1.9x from original 165 PPI)
 LV_FONT_DECLARE(font_tiempos_56);
@@ -40,6 +42,7 @@ struct Layout {
     int16_t panel_pad_x, panel_pad_y;
     int16_t pill_pad_x, pill_pad_y;
     const lv_font_t* title_font;     // screen title / clock
+    const lv_font_t* title_alt_font; // account names too wide for title_font
     const lv_font_t* pct_font;       // big percentage number
     const lv_font_t* ent_pct_font;   // enterprise spending number
     const lv_font_t* pill_font;      // "Current" / "Weekly" pill
@@ -86,6 +89,7 @@ static void compute_layout(const BoardCaps& c) {
     L.pill_pad_x = 18;
     L.pill_pad_y = 6;
     L.title_font   = &font_tiempos_56;
+    L.title_alt_font = &font_tiempos_34;
     L.pct_font     = &font_styrene_48;
     L.ent_pct_font = &font_tiempos_56;
     L.pill_font    = &font_styrene_28;
@@ -148,6 +152,7 @@ static void compute_layout(const BoardCaps& c) {
         L.pill_pad_x = 8;
         L.pill_pad_y = 2;
         L.title_font   = &font_tiempos_34;
+        L.title_alt_font = &font_styrene_20;
         L.pct_font     = &font_styrene_24;
         L.ent_pct_font = &font_tiempos_34;
         L.pill_font    = &font_styrene_14;
@@ -198,7 +203,28 @@ static lv_obj_t* lbl_title;
 static long     clock_base_epoch = 0;
 static uint32_t clock_base_ms = 0;
 static int      clock_fmt = 24;   // 12 or 24, set from the daemon payload
-static int      clock_last_min = -1;   // last rendered minute; avoids redrawing the title every tick
+static int      clock_last_min = -1;   // last rendered minute; avoids recomputing the clock text every tick
+static char     clock_text[12] = "";
+static char     title_text[ACCOUNT_NAME_LEN + 4] = "Usage";   // what lbl_title shows now
+
+// ---- Accounts ----
+// Every payload carries an account slot (0 when the transport has only one).
+// The usage view shows one account at a time; a left/right swipe switches.
+// The title identifies the account: its name, alternating with the clock when
+// the clock is on. With a single account nothing changes ("Usage" / clock).
+static UsageData acct_data[MAX_ACCOUNTS];      // last *good* numbers per account
+static bool      acct_good[MAX_ACCOUNTS];      // acct_data[i] holds real numbers
+static bool      acct_ok[MAX_ACCOUNTS];        // last payload's ok flag
+static uint32_t  acct_ms[MAX_ACCOUNTS];        // lv_tick of the last good payload
+static char      acct_name[MAX_ACCOUNTS][ACCOUNT_NAME_LEN];
+static char      acct_err[MAX_ACCOUNTS][32];
+static int       acct_count = 0;               // highest slot seen + 1
+static int       acct_sel = 0;                 // slot on screen
+static uint32_t  acct_switched_ms = 0;         // when acct_sel last changed (name hold)
+#define TITLE_NAME_HOLD_MS  5000   // after a switch: show the name this long
+#define TITLE_CLOCK_MS      8000   // then alternate: clock this long…
+#define TITLE_NAME_MS       4000   // …then the name this long
+static lv_obj_t* idle_err = nullptr;           // per-account error on the idle screen
 static lv_obj_t* usage_group;   // the two usage panels — shown when connected
 static lv_obj_t* pair_group;    // pairing hint — shown when disconnected
 static lv_obj_t* bar_session;
@@ -318,6 +344,7 @@ static void format_reset_time(int mins, char* buf, size_t len) {
 
 // Forward decls — callbacks defined near ui_show_screen below
 static void global_click_cb(lv_event_t* e);
+static void gesture_cb(lv_event_t* e);
 
 static lv_obj_t* make_panel(lv_obj_t* parent, int x, int y, int w, int h) {
     lv_obj_t* panel = lv_obj_create(parent);
@@ -481,6 +508,16 @@ static void build_idle_group(lv_obj_t* parent) {
     lv_obj_t* creature = splash_mini_create(idle_group, "cloud", L.idle_px);
     if (creature) lv_obj_align(creature, LV_ALIGN_CENTER, 0, -20);
 
+    // Why this account has no data (e.g. "Bad token (401)"), just above the
+    // status line. Hidden when the account has no error.
+    idle_err = lv_label_create(idle_group);
+    lv_label_set_text(idle_err, "");
+    lv_obj_set_style_text_font(idle_err, L.bt_device_font, 0);
+    lv_obj_set_style_text_color(idle_err, COL_AMBER, 0);
+    lv_obj_align(idle_err, LV_ALIGN_BOTTOM_MID, 0,
+                 L.anim_y - lv_font_get_line_height(L.anim_font) - 8);
+    lv_obj_add_flag(idle_err, LV_OBJ_FLAG_HIDDEN);
+
     lv_obj_add_flag(idle_group, LV_OBJ_FLAG_HIDDEN);  // update_view_state decides
 }
 
@@ -493,6 +530,7 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_set_style_pad_all(usage_container, 0, 0);
     lv_obj_clear_flag(usage_container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(usage_container, global_click_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(usage_container, gesture_cb, LV_EVENT_GESTURE, NULL);
 
     lbl_title = lv_label_create(usage_container);
     lv_label_set_text(lbl_title, "Usage");
@@ -605,23 +643,8 @@ void ui_init(void) {
     }
 }
 
-void ui_update(const UsageData* data) {
-    if (!data->valid) return;
-    data_ok = data->ok;
-    if (!data->ok) return;          // a {"ok":false} "no data" beat → fall through to idle, keep last numbers
-    last_data_ms = lv_tick_get();   // a real usage update just landed
-    data_received = true;
-
-    if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
-        clock_base_epoch = data->clock_epoch;
-        clock_base_ms = last_data_ms;
-        clock_fmt = data->clock_fmt;
-    } else if (clock_base_epoch != 0) {   // clock turned off daemon-side → revert title to "Usage"
-        clock_base_epoch = 0;
-        clock_last_min = -1;
-        lv_label_set_text(lbl_title, "Usage");
-    }
-
+// Draw one account's numbers into the usage panels.
+static void render_usage(const UsageData* data) {
     int s_pct = (int)(data->session_pct + 0.5f);
 
     if (data->enterprise) {
@@ -690,6 +713,124 @@ void ui_update(const UsageData* data) {
     }
 }
 
+// Point the freshness state at the selected account and redraw its numbers.
+static void apply_selected_account(void) {
+    const int a = acct_sel;
+    data_ok       = acct_ok[a];
+    data_received = acct_good[a];
+    last_data_ms  = acct_ms[a];
+    if (acct_good[a]) render_usage(&acct_data[a]);
+    if (idle_err) {
+        lv_label_set_text(idle_err, acct_err[a]);
+        if (!acct_ok[a] && acct_err[a][0]) lv_obj_clear_flag(idle_err, LV_OBJ_FLAG_HIDDEN);
+        else                               lv_obj_add_flag(idle_err, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ui_update(const UsageData* data) {
+    if (!data->valid) return;
+    const int a = (data->account >= 0 && data->account < MAX_ACCOUNTS) ? data->account : 0;
+    if (a + 1 > acct_count) acct_count = a + 1;
+    if (data->name[0]) strlcpy(acct_name[a], data->name, sizeof acct_name[a]);
+    acct_ok[a] = data->ok;
+    strlcpy(acct_err[a], data->ok ? "" : data->err, sizeof acct_err[a]);
+
+    // A {"ok":false} "no data" beat → that account falls through to idle and
+    // keeps its last numbers.
+    if (data->ok) {
+        acct_data[a] = *data;
+        acct_good[a] = true;
+        acct_ms[a]   = lv_tick_get();   // a real usage update just landed
+
+        // Wall-clock time is the same whichever account carried it.
+        if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
+            clock_base_epoch = data->clock_epoch;
+            clock_base_ms = acct_ms[a];
+            clock_fmt = data->clock_fmt;
+        } else if (clock_base_epoch != 0) {   // clock turned off daemon-side → title falls back
+            clock_base_epoch = 0;
+            clock_last_min = -1;
+        }
+    }
+
+    if (a == acct_sel) apply_selected_account();
+}
+
+bool ui_select_account(int idx) {
+    if (idx < 0 || idx >= acct_count) return false;
+    if (idx != acct_sel) {
+        acct_sel = idx;
+        usage_rate_reset();   // never compute a usage rate across two accounts
+        Serial.printf("ui: showing account %d (%s)\n", idx + 1,
+                      acct_name[idx][0] ? acct_name[idx] : "unnamed");
+    }
+    acct_switched_ms = lv_tick_get();   // (re)show the name, even on a no-op swipe
+    apply_selected_account();
+    view_state = -1;                    // force update_view_state to re-pick
+    return true;
+}
+
+int ui_selected_account(void) { return acct_sel; }
+
+// Set the title, shrinking to title_alt_font when the text would run into the
+// corner mascot / battery icon. Only touches LVGL when the text changes.
+static void set_title(const char* txt) {
+    if (strcmp(txt, title_text) == 0) return;
+    strlcpy(title_text, txt, sizeof title_text);
+
+    const int slot  = L.small_icons ? LOGO_SMALL_WIDTH : LOGO_WIDTH;
+    const int avail = L.scr_w - 2 * (L.margin + slot + 4);
+    lv_point_t sz;
+    lv_text_get_size(&sz, txt, L.title_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const lv_font_t* f = (sz.x <= avail) ? L.title_font : L.title_alt_font;
+    // Keep a smaller font vertically centred on the normal title line.
+    const int dy = (lv_font_get_line_height(L.title_font) - lv_font_get_line_height(f)) / 2;
+
+    lv_obj_set_style_text_font(lbl_title, f, 0);
+    lv_label_set_long_mode(lbl_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lbl_title, avail);
+    lv_obj_set_style_text_align(lbl_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(lbl_title, txt);
+    lv_obj_align(lbl_title, LV_ALIGN_TOP_MID, L.title_nudge, L.title_y + dy);
+}
+
+static void update_title(uint32_t now) {
+    if (clock_base_epoch > 0) {
+        time_t cur = (time_t)(clock_base_epoch + (now - clock_base_ms) / 1000);
+        struct tm tmv;
+        gmtime_r(&cur, &tmv);   // epoch is already local wall-clock → gmtime keeps it as-is
+        if (tmv.tm_min != clock_last_min) {   // only reformat when the minute changes
+            clock_last_min = tmv.tm_min;
+            if (clock_fmt == 12) {
+                int h12 = tmv.tm_hour % 12;
+                if (h12 == 0) h12 = 12;
+                snprintf(clock_text, sizeof(clock_text), "%d:%02d %s", h12, tmv.tm_min,
+                         tmv.tm_hour < 12 ? "AM" : "PM");
+            } else {
+                snprintf(clock_text, sizeof(clock_text), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+            }
+        }
+    }
+    const bool clock_on = clock_base_epoch > 0;
+
+    if (acct_count <= 1) {              // single account: unchanged behaviour
+        set_title(clock_on ? clock_text : "Usage");
+        return;
+    }
+
+    char fallback[ACCOUNT_NAME_LEN];
+    const char* name = acct_name[acct_sel];
+    if (!name[0]) { snprintf(fallback, sizeof fallback, "Account %d", acct_sel + 1); name = fallback; }
+
+    bool show_name = true;
+    uint32_t since = now - acct_switched_ms;
+    if (clock_on && since >= TITLE_NAME_HOLD_MS) {
+        uint32_t phase = (since - TITLE_NAME_HOLD_MS) % (TITLE_CLOCK_MS + TITLE_NAME_MS);
+        show_name = phase >= TITLE_CLOCK_MS;
+    }
+    set_title(show_name ? name : clock_text);
+}
+
 // Pick the usage-view sub-screen: pairing hint (BLE down), the idle "Zzz" screen
 // (connected but data has gone stale), or the live usage panels. Only re-lays-out
 // on an actual change. The animated status line stays visible everywhere — it
@@ -720,26 +861,8 @@ void ui_tick_anim(void) {
 
     uint32_t now = lv_tick_get();
 
-    // Title clock: once the daemon has sent wall-clock time, replace "Usage" with
-    // the live time, advanced locally so it ticks every minute between payloads.
-    if (clock_base_epoch > 0) {
-        time_t cur = (time_t)(clock_base_epoch + (now - clock_base_ms) / 1000);
-        struct tm tmv;
-        gmtime_r(&cur, &tmv);   // epoch is already local wall-clock → gmtime keeps it as-is
-        if (tmv.tm_min != clock_last_min) {   // only rewrite the title when the minute changes
-            clock_last_min = tmv.tm_min;
-            char tbuf[12];
-            if (clock_fmt == 12) {
-                int h12 = tmv.tm_hour % 12;
-                if (h12 == 0) h12 = 12;
-                snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, tmv.tm_min,
-                         tmv.tm_hour < 12 ? "AM" : "PM");
-            } else {
-                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-            }
-            lv_label_set_text(lbl_title, tbuf);
-        }
-    }
+    // Title: "Usage", the clock, and/or the account name (see update_title).
+    update_title(now);
 
     if (now - anim_msg_start >= ANIM_MSG_MS) {
         anim_msg_idx = (anim_msg_idx + 1) % ANIM_MSG_COUNT;
@@ -782,6 +905,22 @@ static void global_click_cb(lv_event_t* e) {
     (void)e;
     if (current_screen == SCREEN_SPLASH) ui_show_screen(prev_non_splash_screen);
     else                                  ui_show_screen(SCREEN_SPLASH);
+}
+
+// Swipe left → next account, right → previous (wrapping). The usage view only;
+// with one account a swipe just does nothing.
+static void gesture_cb(lv_event_t* e) {
+    (void)e;
+    lv_indev_t* indev = lv_indev_active();
+    if (!indev || current_screen != SCREEN_USAGE) return;
+    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (acct_count > 1 && (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT)) {
+        int step = (dir == LV_DIR_LEFT) ? 1 : acct_count - 1;
+        ui_select_account((acct_sel + step) % acct_count);
+    }
+    // Swallow the rest of this touch so the release is not also a tap
+    // (which would flip to the splash).
+    lv_indev_wait_release(indev);
 }
 
 void ui_show_screen(screen_t screen) {
